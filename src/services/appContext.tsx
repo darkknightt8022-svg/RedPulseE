@@ -1,10 +1,14 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useState,
   type ReactNode,
 } from 'react'
+import { isSupabaseConfigured, supabase } from '../lib/supabase'
+import { mapNotificationRow } from '../lib/mappers'
+import type { Database } from '../types/database.types'
 import type {
   AppState,
   Appointment,
@@ -21,6 +25,28 @@ import type {
   VerificationStatus,
 } from '../types'
 import { INITIAL_STATE } from './seedData'
+import {
+  bookAppointmentInSupabase,
+  confirmFulfillmentInSupabase,
+  createBloodRequestInSupabase,
+  deleteInventoryInSupabase,
+  fetchWorkspaceStateForUser,
+  findLevel1MatchesRpc,
+  findLevel2MatchesRpc,
+  markAllNotificationsReadInSupabase,
+  markNotificationReadInSupabase,
+  registerRoleProfileInSupabase,
+  respondToMatchInSupabase,
+  sendMatchInquiryInSupabase,
+  toggleUserActiveInSupabase,
+  updateAppointmentStatusInSupabase,
+  updateDonorInSupabase,
+  updateRequestStatusInSupabase,
+  uploadVerificationDocument,
+  upsertInventoryInSupabase,
+  verifyBloodBankInSupabase,
+  verifyHospitalInSupabase,
+} from './supabaseData'
 
 const STORAGE_KEY = 'redpulse_demo_state_v1'
 
@@ -36,20 +62,24 @@ function loadState(): AppState {
   }
 }
 
-interface RegisterPayload {
+export interface RegisterPayload {
   name: string
   email: string
   phone: string
+  password?: string
   role: UserRole
   organizationName?: string
   registrationNo?: string
+  licenseNo?: string
   bloodGroup?: BloodGroup
+  dateOfBirth?: string
   location: LocationData
   hasAuthorizedBloodCentre?: boolean
   storageArrangement?: string
+  verificationDocument?: File | null
 }
 
-interface CreateRequestPayload {
+export interface CreateRequestPayload {
   bloodGroup: BloodGroup
   component: BloodComponent
   unitsRequired: number
@@ -62,13 +92,23 @@ interface CreateRequestPayload {
 
 interface AppContextValue {
   state: AppState
+  authMode: 'supabase' | 'demo'
+  loadingAuth: boolean
+  syncError: string | null
+  clearSyncError: () => void
+  refreshWorkspace: () => Promise<void>
+
   demoLogin: (role: UserRole, email?: string) => UserAccount
+  signInWithSupabase: (email: string, password: string) => Promise<UserAccount>
   registerAccount: (payload: RegisterPayload) => UserAccount
+  registerAccountWithSupabase: (payload: RegisterPayload) => Promise<UserAccount>
   logout: () => void
   resetDemoData: () => void
 
   // Blood Requests & Workflow
   createBloodRequest: (payload: CreateRequestPayload) => BloodRequest
+  findLevel1Matches: (requestId: string, maxDistanceKm?: number) => Promise<Database['public']['Functions']['find_level_1_blood_bank_matches']['Returns'] | null>
+  findLevel2Matches: (requestId: string, maxDistanceKm?: number) => Promise<Database['public']['Functions']['find_level_2_coordination_matches']['Returns'] | null>
   sendInquiry: (
     requestId: string,
     targetType: 'blood_bank' | 'hospital',
@@ -93,7 +133,11 @@ interface AppContextValue {
 
   // Blood Bank Inventory
   upsertInventoryItem: (
-    item: Omit<InventoryItem, 'id' | 'lastUpdated'> & { id?: string }
+    item: Omit<InventoryItem, 'id' | 'lastUpdated'> & {
+      id?: string
+      batchNumber?: string
+      storageLocation?: string
+    }
   ) => void
   deleteInventoryItem: (id: string) => void
 
@@ -125,14 +169,133 @@ const uid = (prefix: string) =>
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AppState>(() => loadState())
+  const [authMode, setAuthMode] = useState<'supabase' | 'demo'>('demo')
+  const [loadingAuth, setLoadingAuth] = useState<boolean>(isSupabaseConfigured)
+  const [syncError, setSyncError] = useState<string | null>(null)
+
+  const clearSyncError = useCallback(() => setSyncError(null), [])
+
+  const hydrateFromSupabase = useCallback(async (userId: string) => {
+    const partial = await fetchWorkspaceStateForUser(userId)
+    setState((prev) => ({
+      ...prev,
+      ...partial,
+      settings: {
+        ...prev.settings,
+        demoBannerEnabled: false,
+      },
+    }))
+    setAuthMode('supabase')
+    setSyncError(null)
+    return partial.currentUser!
+  }, [])
+
+  const refreshWorkspace = useCallback(async () => {
+    if (!supabase || authMode !== 'supabase' || !state.currentUser?.id) return
+    try {
+      await hydrateFromSupabase(state.currentUser.id)
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Failed to sync workspace.')
+    }
+  }, [authMode, hydrateFromSupabase, state.currentUser?.id])
+
+  // Hydrate Supabase session on mount and subscribe to auth changes
+  useEffect(() => {
+    if (!supabase) {
+      setLoadingAuth(false)
+      return
+    }
+
+    let mounted = true
+    supabase.auth
+      .getSession()
+      .then(async ({ data: { session } }) => {
+        if (!mounted) return
+        if (session?.user) {
+          try {
+            await hydrateFromSupabase(session.user.id)
+          } catch (err) {
+            setSyncError(err instanceof Error ? err.message : 'Session load failed.')
+          }
+        }
+      })
+      .finally(() => {
+        if (mounted) setLoadingAuth(false)
+      })
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT') {
+        setAuthMode('demo')
+        setState(loadState())
+      } else if (session?.user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED')) {
+        hydrateFromSupabase(session.user.id).catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'Auth sync failed.')
+        })
+      }
+    })
+
+    return () => {
+      mounted = false
+      subscription.unsubscribe()
+    }
+  }, [hydrateFromSupabase])
+
+  // Subscribe to Supabase Realtime notifications & workflow updates
+  useEffect(() => {
+    if (!supabase || authMode !== 'supabase' || !state.currentUser?.id) return
+    const userId = state.currentUser.id
+    const role = state.currentUser.role
+
+    const channel = supabase
+      .channel(`redpulse-live-${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'notifications',
+          filter: `recipient_profile_id=eq.${userId}`,
+        },
+        (payload) => {
+          const row = payload.new as Database['public']['Tables']['notifications']['Row']
+          const mapped = mapNotificationRow(row, role)
+          setState((prev) => ({
+            ...prev,
+            notifications: [mapped, ...prev.notifications],
+          }))
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'blood_requests' },
+        () => {
+          hydrateFromSupabase(userId).catch(() => {})
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'request_matches' },
+        () => {
+          hydrateFromSupabase(userId).catch(() => {})
+        }
+      )
+      .subscribe()
+
+    return () => {
+      supabase?.removeChannel(channel)
+    }
+  }, [authMode, hydrateFromSupabase, state.currentUser?.id, state.currentUser?.role])
 
   useEffect(() => {
+    if (authMode !== 'demo') return
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
     } catch {
       // ignore storage quota errors in demo mode
     }
-  }, [state])
+  }, [authMode, state])
 
   const appendAudit = (
     prev: AppState,
@@ -175,19 +338,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ...prev.notifications,
   ]
 
+  const runSync = (fn: () => Promise<void>) => {
+    if (authMode !== 'supabase' || !supabase) return
+    fn()
+      .then(() => refreshWorkspace())
+      .catch((err) => {
+        setSyncError(err instanceof Error ? err.message : 'Supabase sync failed.')
+      })
+  }
+
   const demoLogin = (role: UserRole, email?: string): UserAccount => {
+    setAuthMode('demo')
+    const baseState = loadState()
     const matched =
       (email
-        ? state.users.find(
+        ? baseState.users.find(
             (u) => u.email.toLowerCase() === email.toLowerCase() && u.role === role
           )
         : undefined) ??
-      state.users.find((u) => u.role === role && u.verificationStatus === 'verified') ??
-      state.users.find((u) => u.role === role) ??
-      state.users[0]
+      baseState.users.find((u) => u.role === role && u.verificationStatus === 'verified') ??
+      baseState.users.find((u) => u.role === role) ??
+      baseState.users[0]
 
-    setState((prev) => ({
-      ...prev,
+    setState({
+      ...baseState,
       currentUser: matched,
       auditLogs: [
         {
@@ -200,13 +374,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
           details: `Signed into ${matched.role} workspace (demo mode).`,
           severity: 'low' as const,
         },
-        ...prev.auditLogs,
+        ...baseState.auditLogs,
       ].slice(0, 100),
-    }))
+    })
     return matched
   }
 
+  const signInWithSupabase = async (email: string, password: string): Promise<UserAccount> => {
+    if (!supabase) {
+      throw new Error('Supabase is not configured. Use Demo Access instead.')
+    }
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password })
+    if (error || !data.user) {
+      throw new Error(error?.message || 'Sign in failed.')
+    }
+    return await hydrateFromSupabase(data.user.id)
+  }
+
   const registerAccount = (payload: RegisterPayload): UserAccount => {
+    setAuthMode('demo')
     const isInstitutional =
       payload.role === 'hospital' || payload.role === 'blood_bank'
     const orgId = isInstitutional ? uid(payload.role === 'hospital' ? 'hosp' : 'bb') : undefined
@@ -275,7 +461,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           {
             id: orgId,
             name: payload.organizationName || payload.name,
-            licenseNo: payload.registrationNo || 'PENDING-LIC',
+            licenseNo: payload.licenseNo || payload.registrationNo || 'PENDING-LIC',
             category: 'Charitable Trust',
             contactPerson: payload.name,
             email: payload.email,
@@ -299,6 +485,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           email: payload.email,
           phone: payload.phone,
           bloodGroup: payload.bloodGroup || 'O+',
+          dateOfBirth: payload.dateOfBirth || prev.donorProfile.dateOfBirth,
           location: payload.location,
         }
       }
@@ -309,7 +496,77 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return newUser
   }
 
+  const registerAccountWithSupabase = async (
+    payload: RegisterPayload
+  ): Promise<UserAccount> => {
+    if (!supabase) {
+      return registerAccount(payload)
+    }
+    if (payload.role === 'admin') {
+      throw new Error('Admin accounts cannot be created via public registration.')
+    }
+    if (!payload.password || payload.password.length < 8) {
+      throw new Error('Password must be at least 8 characters for Supabase registration.')
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email: payload.email,
+      password: payload.password,
+      options: {
+        data: {
+          full_name: payload.name,
+          phone: payload.phone,
+          role: payload.role,
+        },
+      },
+    })
+
+    if (error || !data.user) {
+      throw new Error(error?.message || 'Registration failed.')
+    }
+
+    let docPath: string | undefined
+    if (payload.verificationDocument && data.session) {
+      docPath = await uploadVerificationDocument(data.user.id, payload.verificationDocument)
+    }
+
+    if (data.session) {
+      await registerRoleProfileInSupabase({
+        userId: data.user.id,
+        role: payload.role,
+        name: payload.name,
+        email: payload.email,
+        phone: payload.phone,
+        organizationName: payload.organizationName,
+        registrationNo: payload.registrationNo,
+        licenseNo: payload.licenseNo,
+        bloodGroup: payload.bloodGroup,
+        dateOfBirth: payload.dateOfBirth,
+        location: payload.location,
+        hasAuthorizedBloodCentre: payload.hasAuthorizedBloodCentre,
+        verificationDocumentPath: docPath,
+      })
+      return await hydrateFromSupabase(data.user.id)
+    }
+
+    return {
+      id: data.user.id,
+      name: payload.name,
+      email: payload.email,
+      role: payload.role,
+      organizationName: payload.organizationName,
+      verificationStatus: payload.role === 'donor' ? 'verified' : 'pending',
+      phone: payload.phone,
+      active: true,
+      createdAt: new Date().toISOString(),
+    }
+  }
+
   const logout = () => {
+    if (authMode === 'supabase' && supabase) {
+      supabase.auth.signOut().catch(() => {})
+    }
+    setAuthMode('demo')
     setState((prev) => ({
       ...prev,
       currentUser: null,
@@ -318,6 +575,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const resetDemoData = () => {
     localStorage.removeItem(STORAGE_KEY)
+    setAuthMode('demo')
     setState(INITIAL_STATE)
   }
 
@@ -328,8 +586,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       state.currentUser?.organizationName ||
       'Aster City Medical Centre'
     const refNumber = 1050 + state.requests.length + 1
+    const tempId = uid('req')
     const newReq: BloodRequest = {
-      id: uid('req'),
+      id: tempId,
       referenceCode: `RP-2026-${refNumber}`,
       hospitalId,
       hospitalName,
@@ -376,7 +635,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'medium'
       ),
     }))
+
+    if (authMode === 'supabase' && supabase) {
+      createBloodRequestInSupabase({
+        hospitalId,
+        bloodGroup: payload.bloodGroup,
+        component: payload.component,
+        unitsRequired: payload.unitsRequired,
+        requiredBy: payload.requiredBy,
+        patientReference: payload.patientReference,
+        location: payload.location,
+        notes: payload.notes,
+      })
+        .then(() => refreshWorkspace())
+        .catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'Failed to save blood request.')
+        })
+    }
+
     return newReq
+  }
+
+  const findLevel1Matches = async (requestId: string, maxDistanceKm = 150) => {
+    if (authMode !== 'supabase' || !supabase) return null
+    return await findLevel1MatchesRpc(requestId, maxDistanceKm)
+  }
+
+  const findLevel2Matches = async (requestId: string, maxDistanceKm = 150) => {
+    if (authMode !== 'supabase' || !supabase) return null
+    return await findLevel2MatchesRpc(requestId, maxDistanceKm)
   }
 
   const sendInquiry = (
@@ -456,6 +743,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'medium'
       ),
     }))
+
+    runSync(() =>
+      sendMatchInquiryInSupabase({
+        requestId,
+        targetType,
+        targetId,
+        level,
+        message,
+      })
+    )
   }
 
   const respondToInquiry = (
@@ -553,6 +850,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
         decision === 'Availability Confirmed' ? 'medium' : 'low'
       ),
     }))
+
+    if (state.currentUser?.id) {
+      const responderType =
+        state.currentUser.role === 'hospital' ? 'hospital' : 'blood_bank'
+      runSync(() =>
+        respondToMatchInSupabase({
+          matchId: inquiryId,
+          requestId,
+          userId: state.currentUser!.id,
+          responderType,
+          decision,
+          offeredUnits,
+          message,
+        })
+      )
+    }
   }
 
   const updateRequestStatus = (
@@ -560,7 +873,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     status: RequestStatus,
     note?: string
   ) => {
-    // Only allow Fulfilled via explicit hospital confirmation helper
     if (status === 'Fulfilled') return
     setState((prev) => ({
       ...prev,
@@ -591,39 +903,40 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'low'
       ),
     }))
+
+    runSync(() => updateRequestStatusInSupabase(requestId, status))
   }
 
   const confirmHospitalFulfillment = (requestId: string) => {
+    const req = state.requests.find((r) => r.id === requestId)
     setState((prev) => ({
       ...prev,
-      requests: prev.requests.map((req) =>
-        req.id === requestId
+      requests: prev.requests.map((r) =>
+        r.id === requestId
           ? {
-              ...req,
+              ...r,
               status: 'Fulfilled',
               hospitalConfirmedFulfillment: true,
               updatedAt: new Date().toISOString(),
               timeline: [
-                ...req.timeline,
+                ...r.timeline,
                 {
                   id: uid('tl'),
                   timestamp: new Date().toISOString(),
                   title: 'Fulfillment Confirmed by Hospital',
                   description:
                     'Requesting hospital confirmed receipt of blood units and closed the request.',
-                  actor: prev.currentUser?.name || req.hospitalName,
+                  actor: prev.currentUser?.name || r.hospitalName,
                 },
               ],
             }
-          : req
+          : r
       ),
       notifications: appendNotification(
         prev,
         'blood_bank',
         'Request Marked Fulfilled',
-        `Hospital confirmed delivery for ${
-          prev.requests.find((r) => r.id === requestId)?.referenceCode || requestId
-        }.`,
+        `Hospital confirmed delivery for ${req?.referenceCode || requestId}.`,
         'success'
       ),
       auditLogs: appendAudit(
@@ -634,10 +947,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'medium'
       ),
     }))
+
+    runSync(() =>
+      confirmFulfillmentInSupabase({
+        requestId,
+        unitsRequired: req?.unitsRequired ?? 1,
+        fulfilledByType: req?.assignedBloodBankId
+          ? 'blood_bank'
+          : req?.assignedHospitalId
+            ? 'hospital'
+            : undefined,
+        fulfilledById: req?.assignedBloodBankId ?? req?.assignedHospitalId,
+      })
+    )
   }
 
   const upsertInventoryItem = (
-    item: Omit<InventoryItem, 'id' | 'lastUpdated'> & { id?: string }
+    item: Omit<InventoryItem, 'id' | 'lastUpdated'> & {
+      id?: string
+      batchNumber?: string
+      storageLocation?: string
+    }
   ) => {
     const nowIso = new Date().toISOString()
     setState((prev) => {
@@ -664,6 +994,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ),
       }
     })
+
+    runSync(() => upsertInventoryInSupabase(item))
   }
 
   const deleteInventoryItem = (id: string) => {
@@ -678,6 +1010,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'low'
       ),
     }))
+
+    runSync(() => deleteInventoryInSupabase(id))
   }
 
   const updateDonorProfile = (updates: Partial<DonorProfile>) => {
@@ -701,6 +1035,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'low'
       ),
     }))
+
+    if (state.donorProfile.id) {
+      runSync(() => updateDonorInSupabase(state.donorProfile.id, updates))
+    }
   }
 
   const bookAppointment = (
@@ -737,6 +1075,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'low'
       ),
     }))
+
+    runSync(() =>
+      bookAppointmentInSupabase({
+        donorId: state.donorProfile.id,
+        bloodBankId: payload.bloodBankId,
+        date: payload.date,
+        timeSlot: payload.timeSlot,
+        notes: payload.notes,
+      })
+    )
     return apt
   }
 
@@ -758,6 +1106,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         '/donor/appointments'
       ),
     }))
+
+    if (state.currentUser?.id) {
+      runSync(() =>
+        updateAppointmentStatusInSupabase(id, state.currentUser!.id, status)
+      )
+    }
   }
 
   const updateHospitalVerification = (
@@ -787,6 +1141,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'high'
       ),
     }))
+
+    if (state.currentUser?.id) {
+      runSync(() =>
+        verifyHospitalInSupabase(id, state.currentUser!.id, status)
+      )
+    }
   }
 
   const updateBloodBankVerification = (
@@ -816,9 +1176,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'high'
       ),
     }))
+
+    if (state.currentUser?.id) {
+      runSync(() =>
+        verifyBloodBankInSupabase(id, state.currentUser!.id, status)
+      )
+    }
   }
 
   const toggleUserActive = (id: string) => {
+    const target = state.users.find((u) => u.id === id)
+    const nextActive = target ? !target.active : false
     setState((prev) => ({
       ...prev,
       users: prev.users.map((u) =>
@@ -832,6 +1200,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'medium'
       ),
     }))
+
+    runSync(() => toggleUserActiveInSupabase(id, nextActive))
   }
 
   const updateSettings = (updates: Partial<PlatformSettings>) => {
@@ -855,6 +1225,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         n.id === id ? { ...n, read: true } : n
       ),
     }))
+
+    runSync(() => markNotificationReadInSupabase(id))
   }
 
   const markAllNotificationsRead = (role: UserRole) => {
@@ -864,17 +1236,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
         n.role === role || n.role === 'all' ? { ...n, read: true } : n
       ),
     }))
+
+    if (state.currentUser?.id) {
+      runSync(() => markAllNotificationsReadInSupabase(state.currentUser!.id))
+    }
   }
 
   return (
     <AppContext.Provider
       value={{
         state,
+        authMode,
+        loadingAuth,
+        syncError,
+        clearSyncError,
+        refreshWorkspace,
         demoLogin,
+        signInWithSupabase,
         registerAccount,
+        registerAccountWithSupabase,
         logout,
         resetDemoData,
         createBloodRequest,
+        findLevel1Matches,
+        findLevel2Matches,
         sendInquiry,
         respondToInquiry,
         updateRequestStatus,

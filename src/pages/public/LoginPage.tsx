@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useApp } from '../../services/appContext'
+import { requireSupabase } from '../../lib/supabase'
 import type { UserRole } from '../../types'
 
 const loginSchema = z.object({
@@ -82,9 +83,26 @@ export function LoginPage() {
   const goToWorkspace = (role: UserRole) =>
     navigate(role === 'blood_bank' ? '/blood-bank/dashboard' : `/${role}/dashboard`)
 
-  const onSubmit = (data: LoginFormValues) => {
-    demoLogin(data.role, data.email)
-    goToWorkspace(data.role)
+  const onSubmit = async (data: LoginFormValues) => {
+    // Try Supabase sign in if configured
+    const supabase = requireSupabase()
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: data.email,
+        password: data.password,
+      })
+      if (error) {
+        throw new Error(error.message || 'Sign in failed.')
+      }
+      // Success: set authMode to supabase and hydrate context
+      setAuthMode('supabase')
+      goToWorkspace(data.role)
+      return
+    } catch (err) {
+      // Supabase sign in failed - do NOT fall back to demo silently
+      // Re-throw to show error on form
+      throw err
+    }
   }
 
   return (
@@ -97,11 +115,11 @@ export function LoginPage() {
           Sign in to your REDPULSE workspace
         </h1>
         <p className="mt-2 text-sm text-slate-600">
-          Choose a one-click fictional demo account below, or submit the form. In production, real credentials will be verified by Supabase Auth.
+          Choose a one-click fictional demo account below, or enter real Supabase credentials.
         </p>
       </div>
 
-      {/* Quick Demo Role Cards */}
+      {/* Quick Demo Role Cards - explicit demo access */}
       <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {DEMO_ROLES.map((item) => {
           const Icon = item.icon
@@ -134,7 +152,7 @@ export function LoginPage() {
       {/* Standard Login Form */}
       <div className="mx-auto mt-10 max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8">
         <h2 className="font-heading text-lg font-bold text-[#172b4d]">
-          Sign in with email (Simulated)
+          Sign in with email
         </h2>
         <form onSubmit={handleSubmit(onSubmit)} className="mt-5 space-y-4">
           <div>

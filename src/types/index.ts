@@ -94,6 +94,8 @@ export interface InventoryItem {
   expiryDate: string
   lastUpdated: string
   confirmedByStaff: boolean
+  batchNumber?: string
+  storageLocation?: string
 }
 
 export interface InquiryResponse {
